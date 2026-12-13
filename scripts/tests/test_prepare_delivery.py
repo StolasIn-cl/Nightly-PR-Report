@@ -26,6 +26,34 @@ class PrepareDeliveryTests(unittest.TestCase):
     def test_stale_data_stops(self):
         with self.assertRaises(ValueError): m.preflight(self.root, '2026-11-10')
 
+    def test_preview_cannot_enter_delivery(self):
+        for marker in ({"preview_only": True}, {"full_coverage_summary": {"synthetic": True}}):
+            (self.root / "nightly-report-data.json").write_text(json.dumps({**self.data, **marker}))
+            with self.assertRaisesRegex(ValueError, "Preview data"):
+                m.preflight(self.root, self.data["date"])
+
+    def test_missing_coverage_history_is_created_and_retries_update_one_point(self):
+        day = "2026-11-06"
+        status = published_status()
+        status["checkout_sha"] = "a" * 40
+        data = {
+            "rebuild_status": status,
+            "full_coverage_summary": {"run_date": day, "cpp": {"percent": 24.0}},
+        }
+        path = self.root / "coverage-history.json"
+        self.assertFalse(path.exists())
+        m.update_coverage_history(self.root, day, data)
+        data["full_coverage_summary"]["both"] = {"percent": 70.9, "measurement_complete": False}
+        m.update_coverage_history(self.root, day, data)
+        unchanged = path.read_bytes()
+        m.update_coverage_history(self.root, day, data)
+        self.assertEqual(path.read_bytes(), unchanged)
+        [entry] = json.loads(unchanged)["entries"]
+        self.assertEqual(entry["coverage"], {
+            "both": {"percent": 70.9, "measurement_complete": False},
+            "cpp": {"percent": 24.0},
+        })
+
     def test_friday_preflight_requires_published_full_rebuild_even_with_zero_prs(self):
         self.data.update(date='2026-11-06', pr_count=0, prs=[])
         path = self.root / 'nightly-report-data.json'

@@ -50,9 +50,9 @@ def create_test_workspace(tmpdir):
 
     run_git(["add", "seed.txt"], cwd=source_repo)
     run_git(["commit", "-m", "seed"], cwd=source_repo)
-    run_git(["branch", "data/test-mapping"], cwd=source_repo)
+    run_git(["branch", "data/ci-data-branch"], cwd=source_repo)
     run_git(["remote", "add", "origin", remote_repo], cwd=source_repo)
-    run_git(["push", "origin", "data/test-mapping"], cwd=source_repo)
+    run_git(["push", "origin", "data/ci-data-branch"], cwd=source_repo)
     return workspace, scripts_dir, remote_repo
 
 
@@ -85,6 +85,10 @@ class SetupNightlyReportTests(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 0, msg=result.stderr or result.stdout)
+            self.assertEqual(
+                run_git(["config", "--get-all", "remote.origin.fetch"], cwd=workspace).stdout.splitlines(),
+                ["+refs/heads/data/ci-data-branch:refs/remotes/origin/data/ci-data-branch"],
+            )
 
             local_skill_path = os.path.join(workspace, "SKILL.local.md")
             self.assertTrue(os.path.exists(local_skill_path), "setup should create SKILL.local.md")
@@ -106,6 +110,9 @@ class SetupNightlyReportTests(unittest.TestCase):
     def test_setup_script_runs_under_cp950_console_encoding(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace, scripts_dir, remote_repo = create_test_workspace(tmpdir)
+            run_git(["init"], cwd=workspace)
+            run_git(["remote", "add", "-t", "data/test-mapping", "origin", remote_repo], cwd=workspace)
+            run_git(["remote", "set-branches", "--add", "origin", "other"], cwd=workspace)
 
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "cp950"
@@ -141,6 +148,11 @@ class SetupNightlyReportTests(unittest.TestCase):
             )
             self.assertTrue(os.path.isdir(os.path.join(workspace, ".git")))
             self.assertTrue(os.path.exists(os.path.join(workspace, "SKILL.local.md")))
+            self.assertEqual(
+                run_git(["config", "--get-all", "remote.origin.fetch"], cwd=workspace).stdout.splitlines(),
+                ["+refs/heads/data/ci-data-branch:refs/remotes/origin/data/ci-data-branch",
+                 "+refs/heads/other:refs/remotes/origin/other"],
+            )
 
 
 if __name__ == "__main__":

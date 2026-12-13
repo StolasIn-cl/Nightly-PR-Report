@@ -24,7 +24,7 @@ description: 在不對本機做任何持久化設定的前提下，產生單次�
 | 排程 | `register_tasks.ps1` 註冊 Task Scheduler | 不註冊，Agent 手動跑一次 |
 | `SKILL.local.md` / `recipients.json` | 寫在 repo 根目錄，長期存在 | 只寫在一個暫存資料夾，跑完即刪 |
 | `nightly-report-data.json` / `.html` / `.pdf` | 寫在 repo 根目錄，下次覆蓋 | 寫在暫存資料夾，跑完即刪 |
-| Data branch 清理（`remove_nightly_report_data.py`） | 由排程負責 | **不要執行** — 見下方「禁止事項」 |
+| Coverage 歷史 | 由週六報告更新專案內的 `coverage-history.json` | 產生報告時讀取現有歷史 |
 
 ---
 
@@ -58,9 +58,11 @@ echo $SCRATCH
 
 ## Step 2 — 取得 PR 資料（不建立新的 git 設定）
 
+資料擷取需要已登入並具有 Promeo 讀取權限的 GitHub CLI（`gh`），用於取得 PR 標題、作者和本機缺少的 Git 歷史。
+
 ### 2a. 使用者已有 `promeo-pc-promeo` clone（優先選這條路）
 
-`scripts\get_nightly_report_data.py` 只需要「在一個已設好 `origin` 且能 fetch `data/test-mapping` 的 git repo裡執行」，跟哪個資料夾無關。所以直接在使用者既有的 clone 裡執行即可，**不需要**碰 `Nightly-PR-Report` 這個 repo 的 git 設定：
+`scripts\get_nightly_report_data.py` 只需要「在一個已設好 `origin` 且能 fetch `data/ci-data-branch` 的 git repo裡執行」，跟哪個資料夾無關。所以直接在使用者既有的 clone 裡執行即可，**不需要**碰 `Nightly-PR-Report` 這個 repo 的 git 設定：
 
 ```powershell
 cd <使用者既有的 promeo-pc-promeo clone 路徑>
@@ -107,25 +109,7 @@ python <Nightly-PR-Report 路徑>\scripts\new_pr_report_html.py `
 
 ---
 
-## Step 4 — 產生 Author Notes 並驗證
-
-做法與 [SKILL.md](SKILL.md) Step 3 完全相同（slim payload → 依專案提示產生摘要 → 驗證 → 塞回 placeholder），差別只在所有檔案路徑都指向 `$SCRATCH` 而不是 repo 根目錄：
-
-- 產生的 slim JSON 一樣來自 `$SCRATCH\nightly-report-data.json`。
-- 產生的 HTML 存成 `$SCRATCH\author-summary.html`。
-- 驗證：
-  ```powershell
-  python <Nightly-PR-Report 路徑>\scripts\validate_author_notes.py `
-    --data "$SCRATCH\nightly-report-data.json" `
-    --html "$SCRATCH\author-summary.html"
-  ```
-- 驗證通過後才把內容塞回 `$SCRATCH\nightly-report.html` 的 `<!-- AUTHOR_SUMMARY -->` placeholder。
-
-驗證失敗就停下來回報，不要產生 PDF。
-
----
-
-## Step 5 — 轉成 PDF
+## Step 4 — 轉成 PDF
 
 ```powershell
 node <Nightly-PR-Report 路徑>\scripts\render_report.cjs "$SCRATCH\nightly-report.html" "$SCRATCH\nightly-report.pdf"
@@ -137,11 +121,11 @@ node <Nightly-PR-Report 路徑>\scripts\render_report.cjs "$SCRATCH\nightly-repo
 
 ---
 
-## Step 6 — 依 Step 0 的選擇決定是否寄出
+## Step 5 — 依 Step 0 的選擇決定是否寄出
 
 ### 選擇「不寄」
 
-把 `$SCRATCH\nightly-report.pdf` 的路徑或內容交給使用者確認完即可，跳到「Step 7 — 清理」。
+把 `$SCRATCH\nightly-report.pdf` 的路徑或內容交給使用者確認完即可，跳到「Step 6 — 清理」。
 
 ### 選擇「要寄」
 
@@ -151,7 +135,7 @@ node <Nightly-PR-Report 路徑>\scripts\render_report.cjs "$SCRATCH\nightly-repo
 
 ---
 
-## Step 7 — 清理（一定要做）
+## Step 6 — 清理（一定要做）
 
 報告完成或共用寄送已取得獨立快照後，只清理本次確認過的暫存資料夾；不得刪除共用寄送紀錄／spool 或未知寄送結果所需證據。刪除前核對 SCRATCH 的絕對路徑確實是本次暫存目錄：
 
@@ -167,6 +151,5 @@ Remove-Item -Recurse -Force $SCRATCH
 
 - **不要**執行 `scripts\setup_nightly_report.py` — 它會把 git remote 與 `user.name` / `user.email` 寫進 `Nightly-PR-Report` repo 的 `.git/config` 並持久化。
 - **不要**執行 `scripts\register_tasks.ps1` — 一次性任務不需要 Windows Task Scheduler。
-- **不要**執行 `scripts\remove_nightly_report_data.py` — 這支腳本會修改 GitHub 上共用的 `data/test-mapping` branch（刪除舊的 `pr-runs/` 資料），屬於正式排程機器的職責，一次性使用者不應該動到共用的遠端資料。
-- **不要**把一次性 PAT 寫進任何檔案（`.git/config`、腳本、`recipients.json` 等）；只在單次指令的字串中使用，並於 Step 7 隨暫存 clone 一併刪除。
+- **不要**把一次性 PAT 寫進任何檔案（`.git/config`、腳本、`recipients.json` 等）；只在單次指令的字串中使用，並於 Step 6 隨暫存 clone 一併刪除。
 - **不要**把 `$SCRATCH` 底下的任何檔案複製回 `Nightly-PR-Report` repo 根目錄。

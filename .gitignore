@@ -10,6 +10,7 @@ SKILL.local.md
 
 fetch.log
 cleanup.log
+coverage-history.json
 nightly-report-data.json
 nightly-report-data.json.bak
 nightly-report.html

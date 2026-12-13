@@ -2,7 +2,7 @@
 """
 setup_nightly_report.py
 One-time setup: initialise Nightly-PR-Report as a git repo that tracks the
-data/test-mapping branch of the promeo repository.
+data/ci-data-branch branch of the promeo repository.
 
 Usage:
     python scripts\\setup_nightly_report.py --token <GITHUB_PAT>
@@ -13,17 +13,14 @@ Options:
                     so git fetch works without any interactive prompt.
     --remote-url    Override the GitHub remote URL
                     (default: CyberLink-Team/promeo-pc-promeo).
-    --branch        Data branch to track (default: data/test-mapping).
+    --branch        Data branch to track (default: data/ci-data-branch).
     --git-name      Git commit author name for this repo (prompted if omitted).
     --git-email     Git commit author email for this repo (prompted if omitted).
     --report-email  Semicolon-separated recipients for the nightly report,
                     stored locally in recipients.json (defaults to --git-email if omitted).
 
-Note: commit authorship and the actual GitHub identity used to push/fetch are
-separate. This script only sets the local git identity (user.name/user.email).
-Whoever's credentials authenticate the fetch/push (Windows Credential Manager,
-or an embedded --token / SSH key) determines the real GitHub account used, so
-set that up separately so it is not a machine-wide shared login.
+Configure Git and GitHub CLI read access under the scheduled task's Windows
+user. The local Git identity is independent of these credentials.
 """
 
 import argparse
@@ -132,7 +129,7 @@ def main():
         "--remote-url",
         default="https://github.com/CyberLink-Team/promeo-pc-promeo.git",
     )
-    parser.add_argument("--branch", default="data/test-mapping")
+    parser.add_argument("--branch", default="data/ci-data-branch")
     parser.add_argument(
         "--git-name",
         default="",
@@ -170,29 +167,44 @@ def main():
         git(["init"], cwd=repo_dir, check=True)
         print("[OK] git init done")
 
+    branch_ref = f"refs/heads/{args.branch}"
+    remote_ref = f"refs/remotes/origin/{args.branch}"
+    git(["check-ref-format", branch_ref], cwd=repo_dir, check=True)
     remote_result = git(["remote", "get-url", "origin"], cwd=repo_dir)
     if remote_result.returncode == 0:
         print(f"  Updating remote origin -> {display_url}" + (" (with token)" if args.token else ""))
         git(["remote", "set-url", "origin", remote_url], cwd=repo_dir, check=True)
     else:
         print(f"  Adding remote origin: {display_url}" + (" (with token)" if args.token else ""))
-        git(["remote", "add", "origin", remote_url], cwd=repo_dir, check=True)
+        git(["remote", "add", "-t", args.branch, "origin", remote_url], cwd=repo_dir, check=True)
     print("[OK] remote set")
 
+    if args.branch == "data/ci-data-branch":
+        legacy = "+refs/heads/data/test-mapping:refs/remotes/origin/data/test-mapping"
+        refspec = f"+{branch_ref}:{remote_ref}"
+        key = "remote.origin.fetch"
+        fetch_specs = git(["config", "--local", "--get-all", key], cwd=repo_dir).stdout.splitlines()
+        if legacy in fetch_specs:
+            if refspec in fetch_specs:
+                git(["config", "--local", "--fixed-value", "--unset-all", key, legacy],
+                    cwd=repo_dir, check=True)
+            else:
+                git(["config", "--local", "--fixed-value", "--replace-all", key, refspec, legacy],
+                    cwd=repo_dir, check=True)
+
     print(f"  Fetching origin/{args.branch}...")
-    fetch_result = git(["fetch", "origin", args.branch], cwd=repo_dir, capture=False)
+    fetch_result = git(["fetch", "--no-tags", "--no-recurse-submodules", "origin",
+                        f"{branch_ref}:{remote_ref}"], cwd=repo_dir, capture=False)
     if fetch_result.returncode != 0:
         print(
             "\n[FAIL] git fetch failed.\n"
-            "If you have not provided a token, run:\n"
-            "  python scripts\\setup_nightly_report.py --token <YOUR_PAT>\n"
-            "Required GitHub PAT scopes: Contents (read) for fetch; Contents (write) for cleanup push.",
+            "Configure Git read access to the Promeo repository for this Windows user.",
             file=sys.stderr,
         )
         sys.exit(1)
     print("[OK] fetch done")
 
-    verify_result = git(["rev-parse", "--verify", f"origin/{args.branch}"], cwd=repo_dir)
+    verify_result = git(["rev-parse", "--verify", f"{remote_ref}^{{commit}}"], cwd=repo_dir)
     if verify_result.returncode != 0:
         print(f"[ERROR] origin/{args.branch} not found after fetch.", file=sys.stderr)
         sys.exit(1)
@@ -242,13 +254,10 @@ def main():
     print("Setup complete!")
     print()
     print("Next steps:")
-    print("  1. Register Windows scheduled tasks (if not done yet):")
+    print("  1. Verify GitHub CLI PR read access as the Windows task user.")
+    print("  2. Register the Windows Fetch task (if not done yet):")
     print("       powershell -ExecutionPolicy Bypass -File scripts\\register_tasks.ps1")
-    print("  2. Connect this folder in Cowork (Settings -> Folders)")
-    print("  3. Use SKILL.local.md when configuring the Cowork scheduled task")
-    print("  4. Make sure fetch/push authenticates as YOUR OWN GitHub account,")
-    print("     not a machine-wide shared credential (embedded --token, or a")
-    print("     dedicated SSH key/host alias) - see README for details.")
+    print("  3. Use SKILL.local.md when configuring the Codex report automations.")
     print("=" * 58)
 
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import uuid
+from coverage_history import HISTORY_NAME, coverage_snapshot, read_history, upsert_snapshot
 from get_nightly_report_data import validate_rebuild_status
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,8 @@ def preflight(root, day):
     root = Path(root)
     data = read_json(root / 'nightly-report-data.json')
     dt.date.fromisoformat(day)
+    if data.get("preview_only") or (data.get("full_coverage_summary") or {}).get("synthetic"):
+        raise ValueError("Preview data cannot be used for delivery")
     if data.get('date') != day:
         raise ValueError(f'Report data date {data.get("date")} differs from requested {day}; fetch incomplete or stale')
     if not isinstance(data.get('prs'), list) or data.get('pr_count') != len(data['prs']):
@@ -73,11 +76,28 @@ def sync(root, day, store, sender):
     return status
 
 
+def update_coverage_history(root, day, data):
+    snapshot = coverage_snapshot(data, day)
+    history_path = Path(root) / HISTORY_NAME
+    history = read_history(history_path)
+    if snapshot is None:
+        return {"action": "coverage_history_no_measurements", "date": day}
+    updated = upsert_snapshot(history, snapshot)
+    if updated != history:
+        write_json(history_path, updated)
+    return {"action": "coverage_history_ready", "date": day, "path": str(history_path),
+            "entries": len(updated["entries"])}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['preflight', 'prepare', 'submit', 'sync'])
+    parser.add_argument('action', choices=['preflight', 'update-coverage-history', 'prepare', 'submit', 'sync'])
     parser.add_argument('--date', required=True)
     args = parser.parse_args()
+    if args.action == 'update-coverage-history':
+        data = preflight(ROOT, args.date)
+        print(json.dumps(update_coverage_history(ROOT, args.date, data), ensure_ascii=True))
+        return
     sender = read_json(SHARED / 'config.local.json')['sender_account']
     store = Store()
     if args.action == 'sync':
@@ -98,15 +118,14 @@ def main():
                 if data['pr_count']:
                     html = ROOT / 'nightly-report.html'
                     if html.stat().st_mtime_ns < (ROOT / 'nightly-report-data.json').stat().st_mtime_ns:
-                        raise ValueError('HTML predates current data; generate and validate Author Notes first')
-                    subprocess.run([sys.executable, str(ROOT / 'scripts/validate_author_notes.py'),
-                        '--data', str(ROOT / 'nightly-report-data.json'), '--html', str(ROOT / 'author-summary.html')],
-                        check=True, cwd=ROOT)
+                        raise ValueError('HTML predates current report data')
                     text = html.read_text(encoding='utf-8')
-                    if (ROOT / 'author-summary.html').read_text(encoding='utf-8') not in text:
-                        raise ValueError('Validated Author Notes are not present in HTML')
-                    if args.date not in text or '<!-- AUTHOR_SUMMARY -->' in text:
-                        raise ValueError('HTML date mismatch or Author Notes not inserted')
+                    if '<meta name="report-preview" content="false">' not in text:
+                        raise ValueError('Report HTML must be a production render')
+                    commit = data['data_commit']
+                    if (f'<meta name="report-date" content="{args.date}">' not in text
+                            or f'<meta name="data-commit" content="{commit}">' not in text):
+                        raise ValueError('HTML does not match the current report date and data commit')
                     pdf = ROOT / 'output' / args.date / f'PR-Daily-Report-{args.date}.pdf'
                     subprocess.run(['node', str(ROOT / 'scripts/render_report.cjs'), str(html), str(pdf)],
                         check=True, cwd=ROOT)

@@ -3,8 +3,8 @@
     One-time local setup for the Nightly PR Report.
 
 .DESCRIPTION
-    Prompts for a GitHub PAT locally, configures the repository-specific Git
-    identity and recipient list, then registers the Windows scheduled tasks.
+    Checks the current Windows user's GitHub CLI access, configures the
+    repository and recipients, then registers the Windows Fetch task.
     Run this script from an elevated PowerShell window.
 #>
 
@@ -45,35 +45,28 @@ Write-Host "Git author: $gitName <$gitEmail>"
 Write-Host "Outlook sender: Stolas_In@cyberlink.com (the account already signed in to Outlook Web)"
 Write-Host "Recipients: $($recipients.Count)"
 
-$secureToken = Read-Host "Enter a GitHub PAT with Contents read/write access" -AsSecureString
-$tokenPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
-
-try {
-    $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($tokenPointer)
-    if ([string]::IsNullOrWhiteSpace($token)) {
-        throw "A GitHub PAT is required."
-    }
-
-    & python.exe $setupScript `
-        --token $token `
-        --git-name $gitName `
-        --git-email $gitEmail `
-        --report-email $reportRecipients
-    if ($LASTEXITCODE -ne 0) {
-        throw "Repository setup failed with exit code $LASTEXITCODE."
-    }
-
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $taskScript
-    if ($LASTEXITCODE -ne 0) {
-        throw "Windows scheduled-task registration failed with exit code $LASTEXITCODE."
-    }
-
-    Get-ScheduledTask -TaskName "NightlyPR-Fetch", "NightlyPR-Cleanup" |
-        Select-Object TaskName, State |
-        Format-Table -AutoSize
+if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+    throw "Install GitHub CLI before setting up the report."
 }
-finally {
-    if ($tokenPointer -ne [IntPtr]::Zero) {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPointer)
-    }
+
+& gh api --hostname github.com --method GET 'repos/CyberLink-Team/promeo-pc-promeo/pulls' -f per_page=1 --silent
+if ($LASTEXITCODE -ne 0) {
+    throw "Use gh auth login --hostname github.com as the Windows task user and verify Promeo PR read access."
 }
+
+& python.exe $setupScript `
+    --git-name $gitName `
+    --git-email $gitEmail `
+    --report-email $reportRecipients
+if ($LASTEXITCODE -ne 0) {
+    throw "Repository setup failed with exit code $LASTEXITCODE."
+}
+
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $taskScript
+if ($LASTEXITCODE -ne 0) {
+    throw "Windows Fetch task registration failed with exit code $LASTEXITCODE."
+}
+
+Get-ScheduledTask -TaskName "NightlyPR-Fetch" |
+    Select-Object TaskName, State |
+    Format-Table -AutoSize

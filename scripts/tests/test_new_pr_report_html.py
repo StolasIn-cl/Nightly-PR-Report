@@ -11,128 +11,32 @@ sys.path.insert(0, SCRIPTS_DIR)
 import new_pr_report_html as rpt  # noqa: E402
 
 
-class DurationFormattingTests(unittest.TestCase):
-    def test_fmt_duration_hours(self):
-        self.assertEqual(rpt.fmt_duration(3 * 3600 + 7 * 60), "3h 07m")
-
-    def test_fmt_duration_minutes(self):
-        self.assertEqual(rpt.fmt_duration(12 * 60), "12m 00s")
-
-    def test_fmt_duration_seconds(self):
-        self.assertEqual(rpt.fmt_duration(45), "45s")
-
-    def test_fmt_duration_delta_positive(self):
-        self.assertEqual(rpt.fmt_duration_delta(720), "+12m 00s")
-
-    def test_fmt_duration_delta_negative(self):
-        self.assertEqual(rpt.fmt_duration_delta(-45), "-45s")
-
-
-class TimingSectionTests(unittest.TestCase):
-    def setUp(self):
-        self.previous = {
-            "metadata": {"rebuild_cpu_seconds": 10000},
-            "test_timings": {
-                "test/a_test.dart": 100.0,
-                "test/b_test.dart": 50.0,
-                "test/c_test.dart": 30.0,
-                "test/removed_test.dart": 40.0,
-            },
-        }
-        self.current = {
-            "metadata": {"rebuild_cpu_seconds": 10720},
-            "test_timings": {
-                "test/a_test.dart": 100.0,        # unchanged -> excluded
-                "test/b_test.dart": 50.0 + 20.01,  # +20.01s -> slower
-                "test/c_test.dart": 30.0 - 25.0,   # -25s -> faster
-                "test/new_test.dart": 5.0,         # no baseline -> excluded
-            },
-        }
-
-    def test_legacy_wall_seconds_metadata_still_renders(self):
-        current = {"metadata": {"rebuild_wall_seconds": 600}, "test_timings": {}}
-        previous = {"metadata": {"rebuild_wall_seconds": 480}, "test_timings": {}}
-        html = rpt.build_timing_section(current, previous)
-        self.assertIn("Nightly Rebuild Timing", html)
-        self.assertIn("+2m 00s", html)
-
-    def test_missing_previous_returns_empty(self):
-        self.assertEqual(rpt.build_timing_section(self.current, None), "")
-
-    def test_missing_current_returns_empty(self):
-        self.assertEqual(rpt.build_timing_section(None, self.previous), "")
-
-    def test_exact_20_second_delta_excluded(self):
-        current = {"metadata": {"rebuild_cpu_seconds": 100}, "test_timings": {"test/x_test.dart": 40.0}}
-        previous = {"metadata": {"rebuild_cpu_seconds": 100}, "test_timings": {"test/x_test.dart": 20.0}}
-        html = rpt.build_timing_section(current, previous)
-        self.assertNotIn("x_test.dart", html)
-
-    def test_20_01_second_delta_included(self):
-        current = {"metadata": {"rebuild_cpu_seconds": 100}, "test_timings": {"test/x_test.dart": 40.01}}
-        previous = {"metadata": {"rebuild_cpu_seconds": 100}, "test_timings": {"test/x_test.dart": 20.0}}
-        html = rpt.build_timing_section(current, previous)
-        self.assertIn("x_test.dart", html)
-
-    def test_new_and_removed_tests_excluded(self):
-        html = rpt.build_timing_section(self.current, self.previous)
-        self.assertNotIn("new_test.dart", html)
-        self.assertNotIn("removed_test.dart", html)
-
-    def test_slower_and_faster_grouped_separately(self):
-        html = rpt.build_timing_section(self.current, self.previous)
-        self.assertIn("b_test.dart", html)     # slower
-        self.assertIn("c_test.dart", html)     # faster
-        self.assertNotIn("a_test.dart", html)  # unchanged, excluded
-
-        slower_idx = html.index("Slower")
-        faster_idx = html.index("Faster")
-        b_idx = html.index("b_test.dart")
-        c_idx = html.index("c_test.dart")
-        self.assertTrue(slower_idx < b_idx < faster_idx < c_idx)
-
-    def test_total_time_delta_shown(self):
-        html = rpt.build_timing_section(self.current, self.previous)
-        self.assertIn("+12m", html)  # 10720 - 10000 = 720s = 12m
-
-    def test_row_cap_shows_more_indicator(self):
-        current = {"metadata": {"rebuild_cpu_seconds": 100}, "test_timings": {}}
-        previous = {"metadata": {"rebuild_cpu_seconds": 100}, "test_timings": {}}
-        for i in range(35):
-            key = f"test/slow_{i}_test.dart"
-            previous["test_timings"][key] = 10.0
-            current["test_timings"][key] = 10.0 + 25.0 + i
-        html = rpt.build_timing_section(current, previous)
-        self.assertIn("+5 more", html)  # 35 rows, cap 30 -> 5 more
-
-
-class CoverageSectionTests(unittest.TestCase):
-    def test_coverage_section_shows_snapshot_time_and_mode(self):
+class FullCoverageTests(unittest.TestCase):
+    def test_four_cards_preserve_preview_and_missing_status(self):
         html = rpt.build_coverage_section({
-            "mode": "full",
-            "generated_at": "2026-09-06T22:05:24Z",
-            "dart": {"status": "measured", "percent": 64.12},
-            "cpp": {"status": "measured", "percent": 2.02},
-            "combined": {"status": "measured", "percent": 40.0},
+            "run_date": "2026-12-12", "synthetic": True,
+            "unit": {"percent": 59.77}, "integration": {"percent": 30},
+            "both": {"percent": 69.77}, "cpp": {"percent": 23.52, "measurement_complete": False},
         })
-        self.assertIn("as of 2026-09-06T22:05:24Z", html)
-        self.assertIn("Full", html)
+        for text in ("Unit", "Integration", "Both", "C++", "59.77%", "30%", "69.77%",
+                     "23.52%", "incomplete", "Full rebuild 2026-12-12"):
+            self.assertIn(text, html)
+        self.assertEqual(html.count("Synthetic preview"), 3)
+        self.assertEqual(rpt.build_coverage_section(None).count("unavailable"), 4)
 
-    def test_coverage_section_shows_measured_dart_and_incomplete_cpp(self):
-        html = rpt.build_coverage_section({
-            "complete": False,
-            "dart": {"status": "measured", "percent": 64.12,
-                     "covered_lines": 8298, "eligible_source_lines": 12942},
-            "cpp": {"status": "measured", "measurement_complete": False,
-                    "percent": 2.02, "covered_lines": 811,
-                    "eligible_source_lines": 40196},
-            "combined": {"status": "incomplete", "percent": None},
-        })
-        self.assertIn("Dart", html)
-        self.assertIn("64.12%", html)
-        self.assertIn("C++", html)
-        self.assertIn("incomplete", html)
-        self.assertNotIn("0%", html)
+    def test_history_renders_only_measurements_up_to_report_date(self):
+        history = {"entries": [
+            {"date": "2026-12-11", "coverage": {"cpp": {"percent": 21.0}}},
+            {"date": "2026-12-18", "coverage": {
+                "cpp": {"percent": 22.0}, "both": {"percent": 70.0, "measurement_complete": False}}},
+            {"date": "2026-12-25", "coverage": {"cpp": {"percent": 23.0}}},
+        ]}
+        html = rpt.build_coverage_history_section(history, "2026-12-18")
+        self.assertIn("Coverage History", html)
+        self.assertIn("70.00%", html)
+        self.assertIn("+1.00pp", html)
+        self.assertIn("Hollow markers", html)
+        self.assertNotIn("2026-12-25", html)
 
 
 class CoverageDeltaSectionTests(unittest.TestCase):
@@ -282,28 +186,6 @@ class CppFailureSectionTests(unittest.TestCase):
         self.assertNotIn("Author", html)
 
 
-class UnsafeMergeFolderSectionTests(unittest.TestCase):
-    def test_unsafe_folders_show_folder_only(self):
-        html = rpt.build_unsafe_merge_folders_section({
-            "generated_at": "2026-09-07T06:04:29Z",
-            "commit": "hidden-commit-value",
-            "folders": ["lib/first_folder", "lib/second_folder"],
-        })
-        self.assertIn("Unsafe Merge Folders", html)
-        self.assertIn("Folder", html)
-        self.assertIn("lib/first_folder", html)
-        self.assertIn("lib/second_folder", html)
-        self.assertIn("as of 2026-09-07", html)
-        self.assertNotIn("hidden-commit-value", html)
-        self.assertNotIn("Author", html)
-
-    def test_empty_unsafe_folder_list_is_omitted(self):
-        self.assertEqual(
-            rpt.build_unsafe_merge_folders_section({"folders": []}),
-            "",
-        )
-
-
 class ReportLayoutTests(unittest.TestCase):
     def render_report_with_full_coverage(self):
         data = {
@@ -315,7 +197,12 @@ class ReportLayoutTests(unittest.TestCase):
                     "run_url": "https://example.com/runs/123",
                     "author": "report-author",
                     "title": "Coverage layout regression fixture",
-                    "outcome": "pass",
+                    "outcome": "fail",
+                    "failed_step": "case_fail",
+                    "failed_tests_by_suite": {
+                        "unit": [{"label": "test/pr_unit.dart"}],
+                        "integration": [{"label": "integration_test/pr_integration.dart"}],
+                    },
                     "selected_test_count": 5,
                     "dart_diff_coverage": None,
                     "cpp_diff_coverage": None,
@@ -323,6 +210,15 @@ class ReportLayoutTests(unittest.TestCase):
                 },
             }],
             "pr_count": 1,
+            "rebuild_status": {"operation": "full"},
+            "full_failures": {
+                "unit": [{"path": "test/nightly_unit.dart", "author": {"name": "Unit Author"}}],
+                "integration": [{"path": "integration_test/nightly.dart", "author": {"name": "Integration Author"}}],
+            },
+            "slow_integration_tests": [
+                {"path": "integration_test/slow.dart", "author": {"name": "Timing Author"},
+                 "duration_seconds": 60.01},
+            ],
             "codebase_coverage": {
                 "line_pct": 13.86,
                 "line_hit": 40318,
@@ -335,7 +231,7 @@ class ReportLayoutTests(unittest.TestCase):
             },
             "full_coverage_summary": {
                 "complete": False,
-                "dart": {
+                "unit": {
                     "status": "measured",
                     "percent": 64.12,
                     "covered_lines": 8298,
@@ -348,7 +244,7 @@ class ReportLayoutTests(unittest.TestCase):
                     "covered_lines": 811,
                     "eligible_source_lines": 40196,
                 },
-                "combined": {
+                "both": {
                     "status": "incomplete",
                     "percent": None,
                 },
@@ -379,73 +275,15 @@ class ReportLayoutTests(unittest.TestCase):
         self.assertNotIn("40318/290815 lines", html)
         self.assertNotIn("Codebase coverage", html)
 
-    def test_full_report_places_unsafe_folders_after_rebuild_failures_area(self):
+    def test_full_report_removes_old_sections_and_renders_both_failure_groups(self):
         html = self.render_report_with_full_coverage()
-        self.assertIn("Unsafe Merge Folders", html)
-        self.assertIn("lib/unsafe_folder", html)
-        self.assertIn("Folder", html)
-        self.assertLess(html.index("Unsafe Merge Folders"), html.index("Dart Coverage Delta") if "Dart Coverage Delta" in html else len(html))
-
-    def test_report_styles_priority_labels_without_coloring_note_bodies(self):
-        report_html = self.render_report_with_full_coverage()
-
-        self.assertIn(".priority-label", report_html)
-        self.assertIn(".priority-p1", report_html)
-        self.assertIn(".priority-p2", report_html)
-
-
-class MalformedTimingDataDoesNotCrashReportTests(unittest.TestCase):
-    """End-to-end guard for the final-review finding: a non-numeric value in
-    the upstream test-timings data must not crash the whole nightly report
-    (PR table, coverage, etc.) -- only the timing section should be omitted.
-    """
-
-    def test_non_numeric_test_timing_does_not_crash_main(self):
-        data = {
-            "date": "2026-07-03",
-            "generated_at": "2026-07-03T00:00:00Z",
-            "prs": [],
-            "pr_count": 0,
-            "dart_test_timings": {
-                "metadata": {"rebuild_cpu_seconds": 10720},
-                "test_timings": {
-                    # Malformed: a string instead of a number. This makes
-                    # `curr - prev` inside _timing_rows raise TypeError.
-                    "test/a_test.dart": "not-a-number",
-                },
-            },
-            "dart_test_timings_previous": {
-                "metadata": {"rebuild_cpu_seconds": 10000},
-                "test_timings": {
-                    "test/a_test.dart": 100.0,
-                },
-            },
-        }
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            data_path = os.path.join(tmpdir, "nightly-report-data.json")
-            out_path = os.path.join(tmpdir, "nightly-report.html")
-            with open(data_path, "w", encoding="utf-8") as f:
-                json.dump(data, f)
-
-            script_path = os.path.join(SCRIPTS_DIR, "new_pr_report_html.py")
-            result = subprocess.run(
-                [sys.executable, script_path, "--data", data_path, "--out", out_path],
-                capture_output=True,
-                text=True,
-            )
-
-            self.assertEqual(
-                result.returncode, 0,
-                msg=f"script crashed instead of degrading gracefully.\n"
-                    f"stdout: {result.stdout}\nstderr: {result.stderr}",
-            )
-            self.assertTrue(os.path.exists(out_path), "report HTML was not produced")
-            self.assertIn("build_timing_section failed", result.stderr)
-
-            with open(out_path, encoding="utf-8") as f:
-                html_out = f.read()
-            self.assertIn("<html", html_out)
+        for text in ("Unsafe Merge Folders", "lib/unsafe_folder", "Author Notes", "AUTHOR_SUMMARY", "case_fail"):
+            self.assertNotIn(text, html)
+        for text in ("Nightly Rebuild Failures · Unit", "Nightly Rebuild Failures · Integration",
+                     "Unit Author", "Integration Author", "pr_unit.dart", "pr_integration.dart",
+                     "Failed Unit Tests", "Failed Integration Tests",
+                     "Nightly Rebuild Timing", "Timing Author", "Runtime", "60.01s"):
+            self.assertIn(text, html)
 
 
 if __name__ == "__main__":

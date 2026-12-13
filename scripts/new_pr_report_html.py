@@ -2,8 +2,7 @@
 """
 new_pr_report_html.py  (v3 — PDF-first design)
 Generate a polished HTML report from nightly-report-data.json.
-Designed for weasyprint PDF output (landscape A4, modern CSS).
-The per-author summary section is left as <!-- AUTHOR_SUMMARY --> for LLM fill-in.
+Designed for landscape A4 PDF output.
 
 Usage:
     python3 new_pr_report_html.py [--data FILE] [--out FILE]
@@ -14,8 +13,10 @@ import datetime
 import html as htmllib
 import json
 import os
-import subprocess
 import sys
+from pathlib import Path
+
+from coverage_history import COVERAGE_METRICS, HISTORY_NAME, read_history
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -33,32 +34,6 @@ def fmt_ms(ms):
     return f"{s // 60}m {s % 60}s"
 
 
-def fmt_duration(seconds):
-    """Format a non-negative duration in seconds as '3h 07m' / '12m 00s' / '45s'."""
-    seconds = int(round(seconds))
-    h, rem = divmod(seconds, 3600)
-    m, s = divmod(rem, 60)
-    if h:
-        return f"{h}h {m:02d}m"
-    if m:
-        return f"{m}m {s:02d}s"
-    return f"{s}s"
-
-
-def fmt_duration_delta(seconds):
-    """Format a signed duration delta in seconds as '+12m 00s' / '-45s'."""
-    sign = "+" if seconds >= 0 else "-"
-    return f"{sign}{fmt_duration(abs(seconds))}"
-
-
-def fmt_test_seconds(seconds):
-    """Format a single test's own duration in seconds as '12.3s'."""
-    return f"{seconds:.1f}s"
-
-
-TIMING_ROW_CAP = 30
-
-
 def should_render_coverage_delta(report_date):
     """Coverage delta is a Full snapshot result, shown on Saturday reports."""
     try:
@@ -67,142 +42,7 @@ def should_render_coverage_delta(report_date):
         return False
 
 
-def _rebuild_total_seconds(metadata):
-    """Return the rebuild total from the current or legacy metadata shape."""
-    if not metadata:
-        return None
-    for key in ("rebuild_cpu_seconds", "rebuild_wall_seconds"):
-        value = metadata.get(key)
-        if value is None or isinstance(value, bool):
-            continue
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            continue
-    return None
-
-
-def _timing_rows(current_timings, previous_timings, direction):
-    """Rows (path, prev, curr, delta) where |delta| > 20s, filtered to
-    direction='slower' (delta > 0) or direction='faster' (delta < 0), sorted
-    by |delta| descending. Tests missing from either snapshot are skipped."""
-    rows = []
-    for path, curr in current_timings.items():
-        prev = previous_timings.get(path)
-        if prev is None:
-            continue
-        delta = curr - prev
-        if abs(delta) <= 20:
-            continue
-        if direction == "slower" and delta > 0:
-            rows.append((path, prev, curr, delta))
-        elif direction == "faster" and delta < 0:
-            rows.append((path, prev, curr, delta))
-    rows.sort(key=lambda r: abs(r[3]), reverse=True)
-    return rows
-
-
-def _timing_table(rows, header_bg):
-    TH = (
-        f"padding:9px 11px;background:{header_bg};color:#fff;text-align:left;"
-        "font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;"
-        "white-space:nowrap;"
-    )
-    TD = "padding:8px 11px;border-bottom:1px solid #f1f3f4;vertical-align:top;font-size:12px;"
-    shown = rows[:TIMING_ROW_CAP]
-    trs = []
-    for i, (path, prev, curr, delta) in enumerate(shown):
-        row_bg = "#fafafa" if i % 2 == 0 else "#ffffff"
-        delta_color = "#c62828" if delta > 0 else "#2e7d32"
-        trs.append(
-            f"<tr style='background:{row_bg}'>"
-            f"<td style='{TD}font-family:monospace;font-size:11px'>{esc(path)}</td>"
-            f"<td style='{TD}text-align:right'>{fmt_test_seconds(prev)}</td>"
-            f"<td style='{TD}text-align:right'>{fmt_test_seconds(curr)}</td>"
-            f"<td style='{TD}text-align:right;color:{delta_color};font-weight:700'>"
-            f"{fmt_duration_delta(delta)}</td>"
-            f"</tr>"
-        )
-    table = (
-        f"<table style='border-collapse:collapse;width:100%;font-family:inherit'>"
-        f"<thead><tr>"
-        f"<th style='{TH}'>Test File</th>"
-        f"<th style='{TH}width:90px;text-align:right'>Previous</th>"
-        f"<th style='{TH}width:90px;text-align:right'>Current</th>"
-        f"<th style='{TH}width:80px;text-align:right'>Delta</th>"
-        f"</tr></thead>"
-        f"<tbody>{''.join(trs)}</tbody>"
-        f"</table>"
-    )
-    if len(rows) > TIMING_ROW_CAP:
-        table += (
-            f"<div style='font-size:10px;color:#9e9e9e;font-style:italic;"
-            f"padding:6px 11px'>+{len(rows) - TIMING_ROW_CAP} more</div>"
-        )
-    return table
-
-
-def build_timing_section(current, previous):
-    """Return the Nightly Rebuild Timing HTML block, or '' if either snapshot
-    is missing (e.g. the first night after this feature is rolled out)."""
-    if not current or not previous:
-        return ""
-
-    curr_timings = current.get("test_timings") or {}
-    prev_timings = previous.get("test_timings") or {}
-
-    curr_total = _rebuild_total_seconds(current.get("metadata") or {})
-    prev_total = _rebuild_total_seconds(previous.get("metadata") or {})
-    total_html = ""
-    if curr_total is not None and prev_total is not None:
-        total_html = (
-            f"{fmt_duration(curr_total)}"
-            f" <span style='color:#9e9e9e;font-weight:400'>"
-            f"(vs last: {fmt_duration_delta(curr_total - prev_total)})</span>"
-        )
-
-    slower_rows = _timing_rows(curr_timings, prev_timings, "slower")
-    faster_rows = _timing_rows(curr_timings, prev_timings, "faster")
-
-    if not slower_rows and not faster_rows and not total_html:
-        return ""
-
-    slower_html = ""
-    if slower_rows:
-        slower_html = (
-            f"<div style='margin-bottom:14px'>"
-            f"<div class=\"section-label\" style=\"color:#c62828;padding-left:0;"
-            f"border-bottom:none\">&#9650; Slower &mdash; {len(slower_rows)} test(s)</div>"
-            f"{_timing_table(slower_rows, '#c62828')}"
-            f"</div>"
-        )
-    faster_html = ""
-    if faster_rows:
-        faster_html = (
-            f"<div>"
-            f"<div class=\"section-label\" style=\"color:#2e7d32;padding-left:0;"
-            f"border-bottom:none\">&#9660; Faster &mdash; {len(faster_rows)} test(s)</div>"
-            f"{_timing_table(faster_rows, '#2e7d32')}"
-            f"</div>"
-        )
-
-    header = "Nightly Rebuild Timing"
-    if total_html:
-        header += f" &mdash; {total_html}"
-
-    return (
-        f"\n  <!-- Timing changes -->\n"
-        f"  <div class=\"section\" style=\"margin-top:14px;border-radius:8px\">\n"
-        f"    <div class=\"section-label\">{header}</div>\n"
-        f"    <div style=\"padding:12px 16px\">\n"
-        f"      {slower_html}\n"
-        f"      {faster_html}\n"
-        f"    </div>\n"
-        f"  </div>"
-    )
-
-
-def fmt_cov(cov, failed_step, outcome):
+def fmt_cov(cov):
     if cov is None:
         return "<span style='color:#bdbdbd'>—</span>"
     if cov.get("num_lines", 0) == 0:
@@ -236,129 +76,71 @@ def outcome_accent(outcome):
     return "#bdbdbd"
 
 
-def build_rebuild_section(rft):
-    """Return the Nightly Rebuild Failures HTML block, or '' if no data."""
-    if not rft:
+def build_full_test_section(tests, title, show_duration=False):
+    if tests is None:
         return ""
-    failed_count = rft.get("failed_count", len(rft.get("failed_tests") or []))
-    if not failed_count or not rft.get("failed_tests"):
-        return ""
+    color = "#1565c0" if show_duration else "#c62828"
+    label = f"{esc(title)} &mdash; {len(tests)} test(s)"
+    if not tests:
+        return f"<div class='section'><div class='section-label' style='color:{color}'>{label}</div></div>"
 
-    gen_at   = rft.get("generated_at", "")
-    date_str = f" (as of {esc(gen_at[:10])})" if gen_at else ""
-
-    TH_R = (
-        "padding:9px 11px;background:#c62828;color:#fff;text-align:left;"
-        "font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;"
-        "white-space:nowrap;"
+    th = (
+        f"padding:9px 11px;background:{color};color:#fff;text-align:left;"
+        "font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;white-space:nowrap;"
     )
-    TD_R = "padding:8px 11px;border-bottom:1px solid #f1f3f4;vertical-align:top;font-size:12px;"
+    td = "padding:8px 11px;border-bottom:1px solid #f1f3f4;vertical-align:top;font-size:12px;"
+    headers = ["Test File", "Last Author", "Commit"]
+    if show_duration:
+        headers.append("Runtime")
+    heading = "".join(f"<th style='{th}'>{name}</th>" for name in headers)
 
     rows = []
-    for i, t in enumerate(rft["failed_tests"]):
-        author_obj  = t.get("author") or {}
-        # Strip Windows domain prefix (CLT\ or CLT/)
-        raw_name    = author_obj.get("name") or ""
-        author_name = raw_name.split("\\")[-1].split("/")[-1] if ("\\" in raw_name or "/" in raw_name) else raw_name
-        sha         = author_obj.get("sha") or ""
-        short_sha   = sha[:7] if sha else "—"
-        path        = t.get("path", "")
-        row_bg      = "#fff8f8" if i % 2 == 0 else "#fafafa"
+    for index, test in enumerate(tests):
+        author = test.get("author") or {}
+        name = (author.get("name") or "").replace("\\", "/").split("/")[-1]
+        sha = (author.get("sha") or "")[:7]
+        bg = ("#f5f9ff" if show_duration else "#fff8f8") if index % 2 == 0 else "#fafafa"
+        duration = f"<td style='{td}'>{test['duration_seconds']:g}s</td>" if show_duration else ""
         rows.append(
-            f"<tr style='background:{row_bg}'>"
-            f"<td style='{TD_R}font-family:monospace;font-size:11px'>{esc(path)}</td>"
-            f"<td style='{TD_R}'>{esc(author_name)}</td>"
-            f"<td style='{TD_R}font-family:monospace;font-size:11px;color:#757575'>{esc(short_sha)}</td>"
-            f"</tr>"
+            f"<tr style='background:{bg}'>"
+            f"<td style='{td}font-family:monospace;font-size:11px;overflow-wrap:anywhere'>{esc(test['path'])}</td>"
+            f"<td style='{td}'>{esc(name) or '—'}</td>"
+            f"<td style='{td}font-family:monospace;font-size:11px;color:#757575'>{esc(sha) or '—'}</td>"
+            f"{duration}</tr>"
         )
-
-    table = (
-        f"<table style='border-collapse:collapse;width:100%;font-family:inherit'>"
-        f"<thead><tr>"
-        f"<th style='{TH_R}'>Test File</th>"
-        f"<th style='{TH_R}width:130px'>Last Author</th>"
-        f"<th style='{TH_R}width:64px'>Commit</th>"
-        f"</tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody>"
-        f"</table>"
-    )
-
     return (
-        f"\n  <!-- Rebuild failures -->\n"
-        f"  <div class=\"section rebuild-section\">\n"
-        f"    <div class=\"section-label\" style=\"color:#c62828\">"
-        f"&#9888; Nightly Rebuild Failures &mdash; {failed_count} test(s){date_str}</div>\n"
-        f"    {table}\n"
-        f"  </div>"
-    )
-
-
-def build_unsafe_merge_folders_section(artifact):
-    """Return the current unsafe merge folders as a folder-only warning table."""
-    if not artifact:
-        return ""
-    raw_folders = artifact.get("folders")
-    if not isinstance(raw_folders, list):
-        return ""
-    folders = [folder for folder in raw_folders if isinstance(folder, str) and folder]
-    if not folders:
-        return ""
-
-    generated_at = artifact.get("generated_at")
-    date_str = f" (as of {esc(str(generated_at)[:10])})" if generated_at else ""
-    th_style = (
-        "padding:9px 11px;background:#c62828;color:#fff;text-align:left;"
-        "font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;"
-        "white-space:nowrap;"
-    )
-    td_style = "padding:8px 11px;border-bottom:1px solid #f1f3f4;vertical-align:top;font-size:12px;"
-    rows = []
-    for index, folder in enumerate(folders):
-        row_bg = "#fff8f8" if index % 2 == 0 else "#fafafa"
-        rows.append(
-            f"<tr style='background:{row_bg}'>"
-            f"<td style='{td_style}font-family:monospace'>{esc(folder)}</td>"
-            f"</tr>"
-        )
-    table = (
-        "<table style='border-collapse:collapse;width:100%;font-family:inherit'>"
-        f"<thead><tr><th style='{th_style}'>Folder</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table>"
-    )
-    return (
-        f"\n  <!-- Unsafe merge folders -->\n"
-        f"  <div class=\"section rebuild-section\">\n"
-        f"    <div class=\"section-label\" style=\"color:#c62828\">"
-        f"&#9888; Unsafe Merge Folders &mdash; {len(folders)} folder(s){date_str}</div>\n"
-        f"    {table}\n"
-        f"  </div>"
+        f"<div class='section rebuild-section'>"
+        f"<div class='section-label' style='color:{color}'>{label}</div>"
+        f"<table style='border-collapse:collapse;width:100%'>"
+        f"<thead><tr>{heading}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
     )
 
 
 def build_coverage_section(summary):
-    """Return native Dart, C++, and combined coverage, preserving states."""
-    if not summary:
-        return ""
+    """Render the Full rebuild coverage cards even when publication is pending."""
+    summary = summary or {}
 
     card_style = (
-        "flex:1;min-width:160px;padding:12px 14px;border:1px solid #e0e0e0;"
+        "min-width:0;padding:12px 14px;border:1px solid #e0e0e0;"
         "border-radius:6px;background:#fafbfc"
     )
     cards = []
-    for label, key in (("Dart", "dart"), ("C++", "cpp"), ("Combined", "combined")):
+    for label, key in (("Unit", "unit"), ("Integration", "integration"), ("Both", "both"), ("C++", "cpp")):
         metric = summary.get(key) or {}
         percent = metric.get("percent")
-        status = metric.get("status", "not_applicable")
+        status = metric.get("status", "unavailable")
         has_percent = isinstance(percent, (int, float)) and not isinstance(percent, bool)
-        value = f"{percent:g}%" if has_percent else esc(status)
+        value = f"{percent:g}%" if has_percent else "—"
         state = "incomplete" if metric.get("measurement_complete") is False else status
+        if summary.get("synthetic") and key != "cpp":
+            state = "Synthetic preview"
         lines = metric.get("covered_lines")
         eligible = metric.get("eligible_source_lines")
         detail = ""
         if lines is not None and eligible is not None:
             detail = (
                 f"<div style='font-size:11px;color:#757575;margin-top:3px'>"
-                f"{esc(lines)} / {esc(eligible)} lines</div>"
+                f"{lines:,} / {eligible:,} lines</div>"
             )
         cards.append(
             f"<div style='{card_style}'>"
@@ -369,11 +151,9 @@ def build_coverage_section(summary):
         )
 
     snapshot_details = []
-    if summary.get("generated_at"):
-        snapshot_details.append(f"as of {esc(summary['generated_at'])}")
-    if summary.get("mode"):
-        snapshot_details.append(f"{esc(str(summary['mode']).capitalize())} run")
-    coverage_label = "Coverage"
+    if summary.get("run_date"):
+        snapshot_details.append(f"Full rebuild {esc(summary['run_date'])}")
+    coverage_label = "Total Line Coverage"
     if snapshot_details:
         coverage_label += (
             " <span style='font-size:10px;font-weight:400;text-transform:none;"
@@ -382,9 +162,9 @@ def build_coverage_section(summary):
 
     return (
         f"\n  <!-- Native coverage -->\n"
-        f"  <div class=\"section\">\n"
+        f"  <div class=\"section coverage-section\">\n"
         f"    <div class=\"section-label\">{coverage_label}</div>\n"
-        f"    <div style='padding:12px 16px;display:flex;gap:10px'>{''.join(cards)}</div>\n"
+        f"    <div class='coverage-grid'>{''.join(cards)}</div>\n"
         f"  </div>"
     )
 
@@ -563,11 +343,13 @@ def _quality_metric_points(entries, value_getter):
     return points
 
 
-def _build_quality_metric_chart(entries, title, value_getter, suffix=""):
+def _build_quality_metric_chart(entries, title, value_getter, suffix="", incomplete_dates=None):
     """Render one compact PDF-safe sparkline card, or '' when it has no values."""
     points = _quality_metric_points(entries, value_getter)
     if not points:
         return ""
+    show_status = incomplete_dates is not None
+    incomplete_dates = incomplete_dates or set()
 
     width, height = 220, 180
     left, right, top, bottom = 34, 8, 10, 30
@@ -634,8 +416,8 @@ def _build_quality_metric_chart(entries, title, value_getter, suffix=""):
     point_markers = "".join(
         f"<circle data-quality-point='true' cx='{x_pos(index):.1f}' cy='{y_pos(value):.1f}' "
         f"r='{'3.5' if index == len(points) - 1 else '2'}' "
-        f"fill='{'#1565c0' if index == len(points) - 1 else '#90a4ae'}'/>"
-        for index, (_, value) in enumerate(points)
+        f"fill='{'white' if day in incomplete_dates else '#1565c0'}' stroke='#1565c0'/>"
+        for index, (day, value) in enumerate(points)
     )
     current = values[-1]
     previous = values[-2] if len(values) > 1 else None
@@ -647,12 +429,18 @@ def _build_quality_metric_chart(entries, title, value_getter, suffix=""):
     else:
         delta_html = f" <span style='font-size:11px;color:#2e7d32'>(vs previous: {delta:+,.0f})</span>"
 
+    status = "Latest measurement incomplete" if points[-1][0] in incomplete_dates else ""
+    measurement_status = (
+        f"<div style='min-height:15px;font-size:10px;color:#5f6368'>{status}</div>"
+        if show_status else ""
+    )
     return (
         f"<div style='flex:1;min-width:0;padding:12px 14px;border:1px solid #e0e0e0;"
         f"border-radius:6px;background:#fafbfc'>"
         f"<div style='font-size:11px;color:#5f6368;font-weight:700'>{esc(title)}</div>"
         f"<div style='font-size:19px;font-weight:700;color:#202124;margin:2px 0 6px'>"
         f"{esc(_format_quality_metric(current, suffix))}{delta_html}</div>"
+        f"{measurement_status}"
         f"<svg viewBox='0 0 {width} {height}' width='100%' height='{height}' role='img' "
         f"aria-label='{esc(title)} history chart'>"
         f"{y_minor_axis}{y_axis}{x_minor_axis}{x_axis}{x_labels}"
@@ -692,6 +480,30 @@ def build_quality_metrics_history_section(history):
         "    <div class=\"section-label\">Quality Metrics History</div>\n"
         f"    <div style=\"padding:12px 16px\"><div style=\"display:flex;gap:10px\">{''.join(charts)}</div></div>\n"
         "  </div>"
+    )
+
+
+def build_coverage_history_section(history, report_date):
+    entries = [entry for entry in history["entries"] if entry["date"] <= report_date]
+    charts = []
+    incomplete_points = False
+    for key, label in zip(COVERAGE_METRICS, ("Unit", "Integration", "Both", "C++")):
+        incomplete = {entry["date"] for entry in entries
+                      if (entry["coverage"].get(key) or {}).get("measurement_complete") is False}
+        chart = _build_quality_metric_chart(
+            entries, label, lambda entry: (entry["coverage"].get(key) or {}).get("percent"),
+            "%", incomplete,
+        )
+        if chart:
+            charts.append(chart)
+            incomplete_points |= bool(incomplete)
+    if not charts:
+        return ""
+    legend = " · Hollow markers indicate incomplete measurements" if incomplete_points else ""
+    return (
+        "<div class='section coverage-section'>"
+        f"<div class='section-label'>Coverage History{legend}</div>"
+        f"<div class='coverage-grid'>{''.join(charts)}</div></div>"
     )
 
 
@@ -762,23 +574,15 @@ def fmt_failed_tests(failed_tests):
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
+    project = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", default="", help="Path to nightly-report-data.json")
     parser.add_argument("--out",  default="", help="Output HTML path")
+    parser.add_argument("--coverage-history", type=Path, default=project / HISTORY_NAME)
     args = parser.parse_args()
 
-    if args.data and args.out:
-        data_file = args.data
-        out_file  = args.out
-    else:
-        r = subprocess.run(["git", "rev-parse", "--show-toplevel"],
-                           capture_output=True, text=True, cwd=os.getcwd())
-        if r.returncode != 0:
-            print("Not inside a git repository.", file=sys.stderr)
-            sys.exit(1)
-        git_root = r.stdout.strip()
-        data_file = args.data or os.path.join(git_root, "coverage", "nightly-report-data.json")
-        out_file  = args.out  or os.path.join(git_root, "coverage", "nightly-report.html")
+    data_file = args.data or project / "nightly-report-data.json"
+    out_file = args.out or project / "nightly-report.html"
 
     if not os.path.exists(data_file):
         print(f"Data file not found: {data_file}", file=sys.stderr)
@@ -789,6 +593,11 @@ def main():
     data = json.loads(raw.decode("utf-8"))
 
     date      = data.get("date", "")
+    try:
+        coverage_history_section = build_coverage_history_section(read_history(args.coverage_history), date)
+    except (OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)
     prs       = data.get("prs", [])
     pr_count  = data.get("pr_count", len(prs))
 
@@ -843,7 +652,6 @@ def main():
         pr_num      = s.get("pr_number")
         run_url     = s.get("run_url", "")
         outcome     = s.get("outcome", "")
-        failed_step = s.get("failed_step")
         accent      = outcome_accent(outcome)
         row_bg      = "#fafbfc" if i % 2 == 1 else "#ffffff"
 
@@ -868,13 +676,17 @@ def main():
         )
 
         fail_cell = ""
-        if outcome == "fail":
-            if failed_step:
+        failure_groups = s.get("failed_tests_by_suite") or {}
+        for suite in ("unit", "integration"):
+            chips = fmt_failed_tests(failure_groups.get(suite))
+            if chips:
                 fail_cell += (
-                    f"<div style='color:#c62828;font-size:11px;font-weight:700;"
-                    f"margin-bottom:4px'>{esc(failed_step)}</div>"
+                    f"<div style='color:#202124;font-size:10px;font-weight:700;margin-top:4px'>"
+                    f"Failed {suite.title()} Tests</div>"
+                    f"{chips}"
                 )
-            fail_cell += fmt_failed_tests(s.get("failed_tests") or [])
+        if outcome == "fail" and not fail_cell:
+            fail_cell = "<div style='color:#202124;font-size:10px'>Test details unavailable</div>"
 
         rows.append(
             f"<tr style='background:{row_bg};page-break-inside:avoid'>"
@@ -885,9 +697,9 @@ def main():
             f"<td style='{TD_NB}text-align:center'>{result_cell}</td>"
             f"<td style='{TD_NB}text-align:center'>{test_cell}</td>"
             f"<td style='{TD_NB}text-align:center'>"
-            f"{fmt_cov(s.get('dart_diff_coverage'), failed_step, outcome)}</td>"
+            f"{fmt_cov(s.get('dart_diff_coverage'))}</td>"
             f"<td style='{TD_NB}text-align:center'>"
-            f"{fmt_cov(s.get('cpp_diff_coverage'), failed_step, outcome)}</td>"
+            f"{fmt_cov(s.get('cpp_diff_coverage'))}</td>"
             f"<td style='{TD_NB}text-align:center;color:#5f6368'>"
             f"{fmt_ms(s.get('total_ms'))}</td>"
             f"<td style='{TD_FAIL}'>{fail_cell}</td>"
@@ -902,8 +714,8 @@ def main():
         f"<th style='{TH}'>Title</th>"
         f"<th style='{TH}width:70px;text-align:center'>Result</th>"
         f"<th style='{TH}width:52px;text-align:center'>Tests</th>"
-        f"<th style='{TH}width:48px;text-align:center'>Dart</th>"
-        f"<th style='{TH}width:44px;text-align:center'>C++</th>"
+        f"<th style='{TH}width:48px;text-align:center'>Dart Diff</th>"
+        f"<th style='{TH}width:44px;text-align:center'>C++ Diff</th>"
         f"<th style='{TH}width:52px;text-align:center'>Time</th>"
         f"<th style='{TH}width:200px'>Failure</th>"
         f"</tr></thead>"
@@ -913,36 +725,23 @@ def main():
 
     # ── Rebuild failures section ─────────────────────────────────────────────
 
-    try:
-        rebuild_section = build_rebuild_section(data.get("dart_failed_tests"))
-    except Exception as e:
-        print(f"WARNING: build_rebuild_section failed, omitting section: {e}", file=sys.stderr)
-        rebuild_section = ""
-
-    try:
-        unsafe_merge_folders_section = build_unsafe_merge_folders_section(
-            data.get("unsafe_merge_folders")
+    failures = data.get("full_failures") or {}
+    rebuild = data.get("rebuild_status")
+    rebuild_section = ""
+    timing_section = ""
+    if rebuild:
+        rebuild_section = "".join(
+            build_full_test_section(failures.get(suite), f"Nightly Rebuild Failures · {suite.title()}")
+            for suite in ("unit", "integration")
         )
-    except Exception as e:
-        print(
-            f"WARNING: build_unsafe_merge_folders_section failed, omitting section: {e}",
-            file=sys.stderr,
+        timing_section = build_full_test_section(
+            data.get("slow_integration_tests"), "Nightly Rebuild Timing · Integration > 60s",
+            show_duration=True,
         )
-        unsafe_merge_folders_section = ""
-
-    try:
-        timing_section = build_timing_section(
-            data.get("dart_test_timings"), data.get("dart_test_timings_previous")
-        )
-    except Exception as e:
-        print(f"WARNING: build_timing_section failed, omitting section: {e}", file=sys.stderr)
-        timing_section = ""
-
-    try:
-        coverage_section = build_coverage_section(data.get("full_coverage_summary"))
-    except Exception as e:
-        print(f"WARNING: build_coverage_section failed, omitting section: {e}", file=sys.stderr)
-        coverage_section = ""
+    coverage = data.get("full_coverage_summary") or {}
+    coverage_section = build_coverage_section(coverage)
+    preview = bool(data.get("preview_only") or coverage.get("synthetic"))
+    preview_label = " · Preview" if preview else ""
 
     coverage_delta_section = ""
     if should_render_coverage_delta(date):
@@ -972,6 +771,9 @@ def main():
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="report-date" content="{esc(date)}">
+  <meta name="data-commit" content="{esc(data.get('data_commit'))}">
+  <meta name="report-preview" content="{str(preview).lower()}">
   <style>
     /* ── Reset & base ── */
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
@@ -1040,93 +842,16 @@ def main():
       display: table-header-group;
     }}
 
-    /* ── Author notes section ── */
-    .author-section {{
-      border-top: 3px solid #1565c0 !important;
-      border-radius: 0 0 8px 8px;
+    .coverage-section {{ break-inside: avoid; }}
+    .coverage-grid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      padding: 12px 16px;
     }}
-    .author-section-inner {{
-      padding: 14px 18px 12px;
-    }}
-
-    /* ── Author cards ── */
-    .author-card {{
-      margin-bottom: 12px;
-      border: 1px solid #e8eaed;
-      border-radius: 6px;
-      overflow: hidden;
-      page-break-inside: avoid;
-    }}
-    .author-card-header {{
-      padding: 7px 14px;
-      background: #f5f7ff;
-      border-bottom: 1px solid #e8eaed;
-    }}
-    .author-card-header .name {{
-      font-weight: 700;
-      font-size: 13px;
-      color: #1565c0;
-    }}
-    .author-card-body {{
-      padding: 10px 14px 12px;
-    }}
-
-    /* ── PR entry inside author card ── */
-    .pr-entry {{
-      margin-bottom: 10px;
-    }}
-    .pr-entry .pr-link {{
-      font-size: 12px;
-      color: #202124;
-      margin-bottom: 3px;
-    }}
-    .pr-entry p {{
-      font-size: 12px;
-      color: #5f6368;
-      line-height: 1.55;
-    }}
-    .priority-label {{
-      border-radius: 3px;
-      font-size: 10px;
-      font-weight: 700;
-      padding: 1px 5px;
-    }}
-    .priority-p1 {{
-      background: #fce8e6;
-      color: #b3261e;
-    }}
-    .priority-p2 {{
-      background: #fff3e0;
-      color: #b06000;
-    }}
-
-    /* ── High-risk callout ── */
-    .risk-callout {{
-      margin-top: 6px;
-      display: flex;
-      border-radius: 4px;
-      overflow: hidden;
-    }}
-    .risk-callout .bar {{
-      width: 3px;
-      background: #f57c00;
-      flex-shrink: 0;
-    }}
-    .risk-callout .content {{
-      background: #fff8f0;
-      padding: 6px 10px;
-      font-size: 11px;
-    }}
-    .risk-callout .label {{
-      color: #e65100;
-      font-weight: 700;
-    }}
-    .review-unavailable {{
-      font-size: 11px;
-      color: #bdbdbd;
-      font-style: italic;
-      margin-top: 4px;
-    }}
+    .rebuild-section .section-label {{ break-after: avoid; }}
+    .rebuild-section thead {{ display: table-header-group; }}
+    .rebuild-section tr {{ break-inside: avoid; }}
   </style>
 </head>
 <body>
@@ -1134,7 +859,7 @@ def main():
 
   <!-- Header -->
   <div class="report-header">
-    <h1>PR Daily Report &mdash; {esc(date)}</h1>
+    <h1>PR Daily Report &mdash; {esc(date)}{preview_label}</h1>
     <div>
       {pills_html}
     </div>
@@ -1142,6 +867,8 @@ def main():
   </div>
 
   {coverage_section}
+
+  {coverage_history_section}
 
   {quality_metrics_history_section}
 
@@ -1153,19 +880,7 @@ def main():
 
   {rebuild_section}
 
-  {unsafe_merge_folders_section}
-
   {cpp_failures_section}
-
-  <!-- Author notes -->
-  <div class="section author-section">
-    <div class="author-section-inner">
-      <div class="section-label" style="padding-left:0;border-bottom:none;margin-bottom:14px">
-        Author Notes
-      </div>
-      <!-- AUTHOR_SUMMARY -->
-    </div>
-  </div>
 
   {coverage_delta_section}
 
