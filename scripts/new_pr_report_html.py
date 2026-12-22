@@ -42,21 +42,6 @@ def should_render_coverage_delta(report_date):
         return False
 
 
-def fmt_cov(cov):
-    if cov is None:
-        return "<span style='color:#bdbdbd'>—</span>"
-    if cov.get("num_lines", 0) == 0:
-        return "<span style='color:#9e9e9e;font-style:italic'>—</span>"
-    pct   = round(cov.get("percent", 0), 1)
-    color = "#2e7d32" if pct >= 80 else ("#e65100" if pct >= 50 else "#c62828")
-    bg    = "#e8f5e9" if pct >= 80 else ("#fff3e0" if pct >= 50 else "#ffebee")
-    return (
-        f"<span style='background:{bg};color:{color};border-radius:4px;"
-        f"padding:2px 8px;font-size:11px;font-weight:700'>"
-        f"{pct}%</span>"
-    )
-
-
 def outcome_badge(outcome):
     # Use HTML entities (&#10003; = ✓, &#10007; = ✗, &#8213; = ―) instead of
     # colour emoji so weasyprint renders them without a colour emoji font.
@@ -66,13 +51,15 @@ def outcome_badge(outcome):
         return "&#10007; fail",  "#ffebee", "#c62828"
     if outcome == "skipped":
         return "&#8213; skip",   "#f5f5f5", "#757575"
+    if outcome == "cancelled":
+        return "&#8213; cancelled", "#f5f5f5", "#757575"
     return esc(outcome) or "?", "#ffffff", "#9e9e9e"
 
 
 def outcome_accent(outcome):
     if outcome == "pass":    return "#2e7d32"
     if outcome == "fail":    return "#c62828"
-    if outcome == "skipped": return "#9e9e9e"
+    if outcome in ("skipped", "cancelled"): return "#9e9e9e"
     return "#bdbdbd"
 
 
@@ -696,10 +683,6 @@ def main():
             f"<td style='{TD_TITL}'>{esc(s.get('title',''))}</td>"
             f"<td style='{TD_NB}text-align:center'>{result_cell}</td>"
             f"<td style='{TD_NB}text-align:center'>{test_cell}</td>"
-            f"<td style='{TD_NB}text-align:center'>"
-            f"{fmt_cov(s.get('dart_diff_coverage'))}</td>"
-            f"<td style='{TD_NB}text-align:center'>"
-            f"{fmt_cov(s.get('cpp_diff_coverage'))}</td>"
             f"<td style='{TD_NB}text-align:center;color:#5f6368'>"
             f"{fmt_ms(s.get('total_ms'))}</td>"
             f"<td style='{TD_FAIL}'>{fail_cell}</td>"
@@ -714,8 +697,6 @@ def main():
         f"<th style='{TH}'>Title</th>"
         f"<th style='{TH}width:70px;text-align:center'>Result</th>"
         f"<th style='{TH}width:52px;text-align:center'>Tests</th>"
-        f"<th style='{TH}width:48px;text-align:center'>Dart Diff</th>"
-        f"<th style='{TH}width:44px;text-align:center'>C++ Diff</th>"
         f"<th style='{TH}width:52px;text-align:center'>Time</th>"
         f"<th style='{TH}width:200px'>Failure</th>"
         f"</tr></thead>"

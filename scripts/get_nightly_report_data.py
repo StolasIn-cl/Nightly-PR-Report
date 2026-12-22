@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read a pinned snapshot of the unified CI data branch and build a nightly report."""
+"""Build a nightly report: Full rebuild results from the CI data branch, PR results from GitHub."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -11,14 +11,32 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 
 TAIPEI = datetime.timezone(datetime.timedelta(hours=8))
 SUITES = ("unit", "integration")
 PROMEO_REPOSITORY = "CyberLink-Team/promeo-pc-promeo"
-PR_PATH = re.compile(
-    r"evidence/(unit|integration)-pr/([0-9a-f]{40})/(\d{8}T\d{6}Z)-(\d+)-(\d+)\.json"
-)
+PR_WORKFLOW = "pr-check.yml"
+PR_VALIDATION_JOB = "PR Validation (Dart + C++)"
+# A run can wait hours for a runner or be re-run later, so runs created this many days before the report day are read too.
+PR_LOOKBACK_DAYS = 3
+MAX_UNREADABLE_SHARE = 0.2
+RETRY_DELAYS = (2, 4, 8)
+PR_COMMENT_MARKER = "<!-- promeo-pr-validation-report -->"
+PR_COMMENT_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      title
+      author { login }
+      comments(first: 100) {
+        nodes { body author { login } userContentEdits(first: 100) { nodes { diff } } }
+      }
+    }
+  }
+}
+"""
 FAILED_VERDICTS = {"fail", "timeout", "hang", "crash", "exec_failure", "no_result", "duplicate"}
 
 
@@ -235,86 +253,166 @@ def full_artifacts(ref, status, root, source_root, preview):
     return coverage, failures, slow, cpp_failures
 
 
-def pr_metadata(repo, number, root):
-    result = command(["gh", "api", "--hostname", "github.com", f"repos/{repo}/pulls/{number}",
-                      "--jq", "{author: .user.login, title: .title}"], root)
-    return json.loads(checked(result, f"Unable to load GitHub metadata for {repo}#{number}"))
+def utc_range(day):
+    start = datetime.datetime.combine(day, datetime.time(), TAIPEI).astimezone(datetime.timezone.utc)
+    end = start + datetime.timedelta(days=1, seconds=-1)
+    return "..".join(moment.strftime("%Y-%m-%dT%H:%M:%SZ") for moment in (start, end))
 
 
-def pr_coverage(coverage, language):
-    diff = (coverage.get(language) or {}).get("diff")
-    if not diff or diff.get("total_percent_covered") is None:
+def gh(args, root, description):
+    for delay in (*RETRY_DELAYS, None):
+        result = command(["gh", *args], root)
+        if not result.returncode or delay is None:
+            return checked(result, description)
+        time.sleep(delay)
+
+
+def pr_runs(day, root):
+    """PR Validation runs that may have finished on the report day."""
+    day_start = datetime.datetime.combine(day, datetime.time(), TAIPEI)
+    runs = []
+    # One query per day: GitHub returns at most 1000 runs for a filtered query.
+    for back in range(PR_LOOKBACK_DAYS, -1, -1):
+        created = utc_range(day - datetime.timedelta(days=back))
+        output = gh(["api", "--hostname", "github.com", "--method", "GET", "--paginate",
+                     f"repos/{PROMEO_REPOSITORY}/actions/workflows/{PR_WORKFLOW}/runs",
+                     "-f", f"created={created}", "-f", "per_page=100", "--jq",
+                     ".workflow_runs[] | {id, run_attempt, conclusion, head_sha, display_title, updated_at}"],
+                    root, "Unable to list PR Validation runs")
+        runs.extend(json.loads(line) for line in output.splitlines())
+    return [run for run in runs if timestamp(run["updated_at"]) >= day_start]
+
+
+def pr_comment_history(number, root):
+    """Return the title, author and every revision (newest first) of the PR Validation comment."""
+    owner, name = PROMEO_REPOSITORY.split("/")
+    output = gh(["api", "graphql", "--hostname", "github.com", "-f", f"query={PR_COMMENT_QUERY}",
+                 "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"],
+                root, f"Unable to load {PROMEO_REPOSITORY}#{number}")
+    pr = json.loads(output)["data"]["repository"]["pullRequest"]
+    revisions = []
+    for node in pr["comments"]["nodes"]:
+        # Anybody can write the marker; only the workflow's own comment counts.
+        if (node.get("author") or {}).get("login") != "github-actions" or PR_COMMENT_MARKER not in node["body"]:
+            continue
+        history = [edit["diff"] for edit in node["userContentEdits"]["nodes"] if edit.get("diff")]
+        revisions.extend(history or [node["body"]])
+    return {"title": pr["title"], "author": (pr.get("author") or {}).get("login", ""), "revisions": revisions}
+
+
+def parse_comment(body):
+    """Read one revision of the comment; None when it is not a finished validation."""
+    marker = re.search(r"<!-- ci-run:(\d+):(\d+) -->", body)
+    state = re.search(r"<!-- ci-state:(\{[^\n]*?\}) -->", body)
+    if not marker or not state:
         return None
-    return {"num_lines": diff.get("total_num_lines", 0), "percent": diff["total_percent_covered"]}
+    state = json.loads(state.group(1))
+    if state.get("phase") != "validated":
+        return None
+    selected = [int(count) for count in re.findall(r"^(?:Unit|Integration): selected (\d+)", body, re.MULTILINE)]
+    failed = {"unit": [], "integration": []}
+    blocking = body.partition("**Blocking:**\n")[2].partition("\n\n")[0]
+    for path in re.findall(r"^- `([^`]+\.dart)` \(", blocking, re.MULTILINE):
+        failed["integration" if path.startswith("integration_test/") else "unit"].append({"label": path})
+    return {
+        "run_id": int(marker.group(1)), "attempt": int(marker.group(2)),
+        "outcome": "pass" if state.get("validation") == "passed" else "fail",
+        "selected_test_count": sum(selected) if selected else None,
+        "failed_step": state.get("validationDetail") or "",
+        "failed_tests_by_suite": failed,
+    }
 
 
-def load_prs(ref, day, root):
-    paths = checked(git(["ls-tree", "-r", "--name-only", ref, "--", "evidence/unit-pr",
-                         "evidence/integration-pr"], root), "Unable to list PR evidence")
-    groups = {}
-    for path in paths.splitlines():
-        match = PR_PATH.fullmatch(path)
-        if not match:
+def job_result(run_id, attempt, root):
+    """When one attempt's validation ended and how long it ran, without the wait for a runner."""
+    output = gh(["api", "--hostname", "github.com",
+                 f"repos/{PROMEO_REPOSITORY}/actions/runs/{run_id}/attempts/{attempt}/jobs"],
+                root, f"Unable to load the jobs of run {run_id}/{attempt}")
+    jobs = json.loads(output)["jobs"]
+    validation = next((job for job in jobs if job["name"] == PR_VALIDATION_JOB and job["conclusion"] != "skipped"),
+                      None)
+    if validation:
+        if validation["status"] != "completed":
+            return {"running": True, "completed_at": None, "total_ms": None, "conclusion": None}
+        completed_at = timestamp(validation["completed_at"])
+        total_ms = round((completed_at - timestamp(validation["started_at"])).total_seconds() * 1000)
+        return {"running": False, "completed_at": completed_at, "total_ms": total_ms,
+                "conclusion": validation["conclusion"]}
+    # The validation never ran (an earlier job failed, or the run was cancelled while queued).
+    running = any(job["status"] != "completed" for job in jobs)
+    ends = [timestamp(job["completed_at"]) for job in jobs if job["completed_at"]]
+    return {"running": running, "completed_at": None if running or not ends else max(ends),
+            "total_ms": None, "conclusion": None}
+
+
+def optional(query, *args):
+    """The answer of a query about one row, or None when it still fails after the retries."""
+    try:
+        return query(*args)
+    except RuntimeError as error:
+        print(f"WARNING: {error}", file=sys.stderr)
+        return None
+
+
+def load_prs(day, root):
+    runs = {}
+    for item in pr_runs(day, root):
+        number = re.search(r"#(\d+)\s*$", item["display_title"])
+        if number and item["conclusion"] != "skipped":
+            runs.setdefault(int(number.group(1)), {})[item["id"]] = item
+    if not runs:
+        return []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        histories = dict(zip(runs, pool.map(lambda number: optional(pr_comment_history, number, root), runs)))
+
+        # One candidate row per run attempt: every attempt the comment reports, and each run's latest attempt.
+        candidates = {}
+        for number, by_id in runs.items():
+            for body in (histories[number] or {}).get("revisions", []):
+                parsed = parse_comment(body)
+                if parsed and parsed["run_id"] in by_id:
+                    candidates.setdefault((parsed["run_id"], parsed["attempt"]), (number, parsed))
+            for item in by_id.values():
+                candidates.setdefault((item["id"], item["run_attempt"]), (number, None))
+        jobs = dict(zip(candidates, pool.map(lambda key: optional(job_result, *key, root), candidates)))
+
+    rows, unreadable = [], 0
+    for (run_id, attempt), (number, parsed) in candidates.items():
+        item, history, result = runs[number][run_id], histories[number], jobs[(run_id, attempt)]
+        failed_query = history is None or result is None
+        if result is None:
+            result = {"running": item["conclusion"] is None, "completed_at": None, "total_ms": None,
+                      "conclusion": None}
+        finished = result["completed_at"] or timestamp(item["updated_at"])
+        if (result["running"] and not parsed) or finished.astimezone(TAIPEI).date() != day:
             continue
-        suite, head, stamp, run_id, attempt = match.groups()
-        published = datetime.datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(
-            tzinfo=datetime.timezone.utc
-        )
-        if published.astimezone(TAIPEI).date() != day:
-            continue
-        record = git_json(ref, path, root) or {}
-        trusted = record.get("trusted") or {}
-        if (trusted.get("source"), trusted.get("headSha"), str(trusted.get("runId")),
-            str(trusted.get("attempt"))) != ("workflow_run", head, run_id, attempt):
-            raise ValueError(f"PR evidence identity mismatch at {path}")
-        groups.setdefault((head, run_id, attempt), {})[suite] = (stamp, record)
+        summary = {"outcome": None, "selected_test_count": None, "failed_step": "", "failed_tests_by_suite": {}}
+        if parsed:
+            summary.update((key, value) for key, value in parsed.items() if key not in ("run_id", "attempt"))
+        else:
+            conclusion = result["conclusion"] or item["conclusion"]
+            summary["outcome"] = {"success": "pass", "failure": "fail", "timed_out": "fail",
+                                  "cancelled": "cancelled"}.get(conclusion)
+            if not summary["outcome"]:
+                continue
+        history = history or {"title": re.sub(r"^\[PR Validation\] |\s*·\s*#\d+\s*$", "", item["display_title"]),
+                              "author": ""}
+        summary.update(
+            pr_number=number, title=history["title"], author=history["author"],
+            total_ms=None if summary["outcome"] == "cancelled" else result["total_ms"],
+            generated_at=finished.astimezone(TAIPEI).isoformat(),
+            run_url=f"https://github.com/{PROMEO_REPOSITORY}/actions/runs/{run_id}/attempts/{attempt}")
+        rows.append({"head_sha": item["head_sha"], "summary": summary, "parsed": bool(parsed)})
+        unreadable += failed_query
 
-    metadata = {}
-    prs = []
-    for (head, run_id, attempt), entries in groups.items():
-        # The Integration evidence can be present without a Unit evidence file.
-        records = [entries[suite][1] for suite in ("integration", "unit") if suite in entries]
-        repo = records[0]["repository"]
-        number = records[0]["trusted"]["prNumber"]
-        if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
-                or not isinstance(number, int) or number < 1
-                or any((r["repository"], r["trusted"]["prNumber"]) != (repo, number)
-                       for r in records)):
-            raise ValueError(f"Inconsistent PR evidence for run {run_id}/{attempt}")
-        key = (repo, number)
-        if key not in metadata:
-            metadata[key] = pr_metadata(repo, number, root)
-
-        failed = {}
-        selected = []
-        for suite, (_, record) in entries.items():
-            rows_key, path_key = ("files", "path") if suite == "unit" else ("cases", "target")
-            check_key = "suite" if suite == "unit" else "check"
-            count = ((record.get(check_key) or {}).get("counts") or {}).get("selected")
-            if isinstance(count, int):
-                selected.append(count)
-            failed[suite] = [{"label": row[path_key]} for row in record.get(rows_key) or []
-                             if row.get(path_key) and row.get("verdict") in FAILED_VERDICTS]
-
-        check = records[0].get("check") or {}
-        conclusion = records[0]["trusted"].get("workflowConclusion") or check.get("conclusion")
-        outcome = {"success": "pass", "failure": "fail", "timed_out": "fail",
-                   "cancelled": "skipped", "skipped": "skipped"}.get(conclusion, conclusion)
-        fields = {language: next((metric for record in records
-                                  if (metric := pr_coverage(record.get("coverage") or {}, language))), None)
-                  for language in ("dart", "ffi")}
-        duration = check.get("durationSeconds")
-        prs.append({"head_sha": head, "summary": {
-            **metadata[key], "pr_number": number, "outcome": outcome,
-            "run_url": f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}",
-            "generated_at": max(stamp for stamp, _ in entries.values()),
-            "selected_test_count": sum(selected) if selected else None,
-            "dart_diff_coverage": fields["dart"], "cpp_diff_coverage": fields["ffi"],
-            "total_ms": round(duration * 1000) if isinstance(duration, (int, float)) else None,
-            "failed_step": ", ".join(check.get("failureKinds") or []),
-            "failed_tests_by_suite": failed,
-        }})
-    return sorted(prs, key=lambda pr: pr["summary"]["generated_at"])
+    if unreadable > MAX_UNREADABLE_SHARE * len(rows):
+        raise RuntimeError(f"GitHub queries failed for {unreadable} of {len(rows)} PR rows")
+    finished_rows = [row for row in rows if row["summary"]["outcome"] != "cancelled"]
+    if finished_rows and not any(row["parsed"] for row in rows):
+        raise RuntimeError("No PR Validation result could be read; check the PR comment format")
+    for row in rows:
+        del row["parsed"]
+    return sorted(rows, key=lambda row: (row["summary"]["generated_at"], row["summary"]["run_url"]))
 
 
 def main():
@@ -339,7 +437,7 @@ def main():
         coverage, failures, slow, cpp_failures = full_artifacts(
             ref, status, root, args.source_repo or root, args.preview_coverage
         )
-        prs = load_prs(ref, day, root)
+        prs = load_prs(day, root)
         report = {
             "date": day.isoformat(), "generated_at": datetime.datetime.now(TAIPEI).isoformat(timespec="seconds"),
             "data_branch": args.data_branch, "data_commit": ref, "pr_count": len(prs), "prs": prs,

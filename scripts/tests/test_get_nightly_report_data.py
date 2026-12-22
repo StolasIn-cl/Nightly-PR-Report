@@ -1,4 +1,5 @@
 import datetime
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -99,25 +100,135 @@ class UnifiedDataTests(unittest.TestCase):
             self.assertEqual("unit" in coverage, preview)
             self.assertEqual(coverage["cpp"]["percent"], 23.52)
 
-    def test_pairs_pr_failures_and_preserves_diff_coverage(self):
-        stem = f"{CHECKOUT}/20261211T154437Z-100-1.json"
-        paths = [f"evidence/{suite}-pr/{stem}" for suite in ("integration", "unit")]
-        paths.append(f"evidence/unit-pr/{CHECKOUT}/20261211T160001Z-101-1.json")
-        trusted = {"source": "workflow_run", "headSha": CHECKOUT, "runId": "100", "attempt": 1,
-                   "workflowConclusion": "failure", "prNumber": 4}
-        coverage = {"dart": {"diff": {"total_num_lines": 12, "total_percent_covered": 70}}}
-        common = {"repository": "test/repo", "trusted": trusted, "coverage": coverage}
-        integration = {**common, "check": {"counts": {"selected": 3}},
-                       "cases": [{"target": "i.dart", "verdict": "fail"}]}
-        unit = {**common, "suite": {"counts": {"selected": 5}},
-                "files": [{"path": "u.dart", "verdict": "fail"}, {"path": "p.dart", "verdict": "pass"}]}
-        with patch.object(report, "git", return_value=completed("\n".join(paths))), \
-                patch.object(report, "git_json", side_effect=[integration, unit]), \
-                patch.object(report, "pr_metadata", return_value={"title": "PR", "author": "author"}) as gh:
-            [pr] = report.load_prs("pinned", FRIDAY, ".")
-        gh.assert_called_once()
-        summary = pr["summary"]
-        self.assertEqual(summary["selected_test_count"], 8)
-        self.assertEqual(summary["dart_diff_coverage"], {"num_lines": 12, "percent": 70})
-        self.assertEqual(summary["failed_tests_by_suite"],
-                         {"integration": [{"label": "i.dart"}], "unit": [{"label": "u.dart"}]})
+
+
+def comment(run, attempt=1, validation="passed", phase="validated", detail="", blocking=()):
+    state = {"phase": phase, "head": CHECKOUT, "validation": validation, "validationDetail": detail}
+    lines = ["<!-- promeo-pr-validation-report -->", f"<!-- ci-run:{run}:{attempt} -->",
+             "<!-- ci-state:" + json.dumps(state, separators=(",", ":")) + " -->", "## PR Validation", "",
+             f"Head `aaaaaaa` \u00b7 [Run {run}, attempt {attempt}](u) \u00b7 17 min \u00b7 updated x", ""]
+    if blocking:
+        lines += ["**Blocking:**", *[f"- {item}" for item in blocking], ""]
+    lines += ["Integration: selected 9, pass 8, fail 1<br>", "Unit: selected 2, pass 2<br>"]
+    return "\n".join(lines)
+
+
+DAY = datetime.date(2026, 12, 21)
+
+
+def job(name, start, end, conclusion="success"):
+    return {"name": name, "status": "completed", "conclusion": conclusion,
+            "started_at": f"2026-12-21T{start}Z", "completed_at": f"2026-12-21T{end}Z"}
+
+
+def finished(at, total_ms=1000):
+    value = at if "T" in at else f"2026-12-21T{at}Z"
+    return {"completed_at": report.timestamp(value), "total_ms": total_ms, "conclusion": None,
+            "running": False}
+
+
+def run(number, run_id, conclusion, attempt=1, created="2026-12-21T02:00:00Z"):
+    return {"id": run_id, "run_attempt": attempt, "conclusion": conclusion, "head_sha": CHECKOUT,
+            "display_title": f"[PR Validation] fix #1 thing \u00b7 #{number}",
+            "created_at": created, "updated_at": "2026-12-21T02:30:00Z"}
+
+
+class GitHubPrTests(unittest.TestCase):
+    def test_day_range_is_the_taipei_day(self):
+        self.assertEqual(report.utc_range(DAY), "2026-12-20T16:00:00Z..2026-12-21T15:59:59Z")
+
+    def test_comment_yields_counts_failures_and_duration(self):
+        parsed = report.parse_comment(comment(5, validation="failed", detail="Integration 1 failed", blocking=[
+            "`integration_test/a_test.dart` (fail): exit code 1", "`test/b_test.dart` (timeout)",
+            "static gate `x`: broken"]))
+        self.assertEqual((parsed["run_id"], parsed["attempt"], parsed["outcome"]), (5, 1, "fail"))
+        self.assertEqual(parsed["selected_test_count"], 11)
+        self.assertNotIn("total_ms", parsed)
+        self.assertEqual(parsed["failed_step"], "Integration 1 failed")
+        self.assertEqual(parsed["failed_tests_by_suite"], {
+            "integration": [{"label": "integration_test/a_test.dart"}], "unit": [{"label": "test/b_test.dart"}]})
+
+    def test_time_is_the_validation_job_run_without_queueing(self):
+        jobs = [job("L10n String Check", "18:11:35", "18:11:59"),
+                job("PR Validation (Dart + C++)", "18:12:31", "18:24:28", "failure")]
+        with patch.object(report, "gh", return_value=json.dumps({"jobs": jobs})) as gh:
+            result = report.job_result(100, 2, ".")
+        self.assertIn("runs/100/attempts/2/jobs", gh.call_args.args[0][-1])
+        self.assertEqual((result["total_ms"], result["conclusion"], result["running"]), (717000, "failure", False))
+        self.assertEqual(result["completed_at"], report.timestamp("2026-12-21T18:24:28Z"))
+
+    def test_job_that_never_ran_has_no_time_and_an_unfinished_one_is_running(self):
+        jobs = [job("L10n String Check", "01:00:00", "01:00:20", "failure"),
+                job("PR Validation (Dart + C++)", "01:00:20", "01:00:20", "skipped")]
+        with patch.object(report, "gh", return_value=json.dumps({"jobs": jobs})):
+            result = report.job_result(100, 1, ".")
+        self.assertIsNone(result["total_ms"])
+        self.assertFalse(result["running"])
+        jobs[1].update(conclusion=None, completed_at=None, status="in_progress")
+        with patch.object(report, "gh", return_value=json.dumps({"jobs": jobs})):
+            self.assertTrue(report.job_result(100, 1, ".")["running"])
+
+    def test_running_comment_is_not_a_result(self):
+        self.assertIsNone(report.parse_comment(comment(5, phase="running")))
+
+    def load(self, runs, histories, jobs):
+        def history(number, root):
+            value = histories[number]
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        with patch.object(report, "pr_runs", return_value=runs), \
+                patch.object(report, "pr_comment_history", side_effect=history), \
+                patch.object(report, "job_result", side_effect=lambda run_id, attempt, root: jobs[run_id]):
+            return [row["summary"] for row in report.load_prs(DAY, ".")]
+
+    def test_history_keeps_every_run_and_shows_cancelled_runs_without_details(self):
+        runs = [run(4, 100, "failure"), run(4, 101, "success"), run(4, 102, "cancelled"), run(4, 103, "skipped"),
+                run(4, 104, "failure")]
+        # Newest first, like GitHub; the older revision of run 101 predates its merge result.
+        pr = {"title": "T", "author": "a", "revisions": [
+            comment(101), comment(101), comment(100, validation="failed", detail="Integration 1 failed")]}
+        jobs = {number: finished(f"0{number - 99}:00:00", 1000 * number) for number in (100, 101, 102, 104)}
+        rows = self.load(runs, {4: pr}, jobs)
+        self.assertEqual([s["run_url"].split("/runs/")[1] for s in rows],
+                         ["100/attempts/1", "101/attempts/1", "102/attempts/1", "104/attempts/1"])
+        self.assertEqual([s["outcome"] for s in rows], ["fail", "pass", "cancelled", "fail"])
+        self.assertEqual([s["total_ms"] for s in rows], [100000, 101000, None, 104000])
+        self.assertEqual((rows[0]["pr_number"], rows[0]["title"], rows[0]["author"]), (4, "T", "a"))
+        self.assertIsNone(rows[2]["selected_test_count"])
+
+    def test_a_run_belongs_to_the_day_it_finished(self):
+        runs = [run(4, 100, "success", created="2026-12-20T02:00:00Z"), run(4, 101, "success"), run(4, 102, None)]
+        pr = {"title": "T", "author": "a", "revisions": [comment(101), comment(100)]}
+        jobs = {100: finished("01:00:00"),                      # created the day before, finished on the report day
+                101: finished("2026-12-21T16:00:00Z"),          # finished after Taipei midnight
+                102: {"completed_at": None, "total_ms": None, "conclusion": None, "running": True}}
+        rows = self.load(runs, {4: pr}, jobs)
+        self.assertEqual([s["run_url"].split("/runs/")[1] for s in rows], ["100/attempts/1"])
+
+    def test_a_failed_query_leaves_a_row_without_details(self):
+        runs = [run(number, 100 + number, "success") for number in range(1, 11)]
+        histories = {n: {"title": "T", "author": "a", "revisions": [comment(100 + n)]} for n in range(1, 11)}
+        histories[1] = RuntimeError("offline")
+        jobs = {100 + n: finished("01:00:00") for n in range(1, 11)}
+        rows = {s["pr_number"]: s for s in self.load(runs, histories, jobs)}
+        self.assertEqual((rows[1]["outcome"], rows[1]["selected_test_count"], rows[1]["title"]),
+                         ("pass", None, "fix #1 thing"))
+        histories[2] = histories[3] = RuntimeError("offline")
+        with self.assertRaisesRegex(RuntimeError, "3 of 10"):
+            self.load(runs, histories, jobs)
+
+    def test_gh_retries_three_times(self):
+        with patch.object(report, "command", side_effect=[completed(returncode=1)] * 3 + [completed("ok")]) as call, \
+                patch.object(report.time, "sleep"):
+            self.assertEqual(report.gh(["x"], ".", "query"), "ok")
+        self.assertEqual(call.call_count, 4)
+        with patch.object(report, "command", return_value=completed(returncode=1, stderr="boom")), \
+                patch.object(report.time, "sleep"), self.assertRaisesRegex(RuntimeError, "boom"):
+            report.gh(["x"], ".", "query")
+
+    def test_unreadable_comments_stop_the_report(self):
+        pr = {"title": "T", "author": "a", "revisions": ["changed format"]}
+        with self.assertRaisesRegex(RuntimeError, "comment format"):
+            self.load([run(4, 100, "success")], {4: pr}, {100: finished("01:00:00")})

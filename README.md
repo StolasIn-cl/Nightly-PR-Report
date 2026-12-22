@@ -21,7 +21,6 @@
 | 擷取前一天的資料 | 週二至週五 07:30；週六 19:30 | Windows `NightlyPR-Fetch`（兩組觸發時間） |
 | 產生報告並寄送 | 週二至週五 09:00 | Codex `Nightly PR report` |
 | 產生週五報告並寄送 | 週六 20:00 | Codex `Nightly PR report — Saturday` |
-| 清理過期的 PR evidence | 發布新 evidence 時，按 CI 設定清理逾 30 天資料 | Promeo CI evidence publisher |
 
 WER 由另一個專案每日 08:00 觸發。兩者共用寄送鎖，即使工作重疊，也不會同時操作 Outlook。以上是觸發時間，實際寄出時間取決於報告產生與寄送耗時。
 
@@ -131,10 +130,10 @@ python scripts/new_pr_report_html.py --data nightly-report-data.json --out night
 | C++ 總行覆蓋率 | 同次 Full 的 `evidence/cpp-full/<run-id>-<attempt>/cpp-total-coverage.json` |
 | Full 失敗測試與 Integration 耗時 | 回溯到 `state/{unit,integration}-publish-state.json` 同時對應的 Full 發布 commit，讀該 commit 的 `timing/{unit,integration}-timing.json`。Integration 耗時表只列超過 60 秒的測試 |
 | Full 測試作者 | 該 Full checkout 中最後修改測試檔的 Git 作者 |
-| PR 結果、失敗測試與變更行覆蓋率 | `evidence/{unit,integration}-pr/`，按台北時間的 evidence 發布日期統計，並合併同一個驗證 run/attempt。Dart Diff 採用該次驗證有收集到的 Dart traces。缺少 evidence 的驗證不列入 |
+| PR 結果與失敗測試 | GitHub：`pr-check.yml` 的 workflow run 清單（按台北時間的驗證完成日期；往前多讀 3 天建立的 run），加上各 PR 的 PR Validation comment 編輯歷史。一個 run/attempt 一列；被取消且沒有驗證結果的 run 列為 cancelled，細節顯示「—」。每筆查詢失敗重試 3 次，仍失敗的列細節顯示「—」，超過兩成的列失敗就停止。時間是 `PR Validation (Dart + C++)` job 的起訖差，不含排隊。PR 驗證不產生覆蓋率。CI 修改 comment 格式時要一起調整解析 |
 | PR 作者與標題 | GitHub PR API |
 
-`get_nightly_report_data.py` 以 evidence 裡的 repo 和 PR 編號自動查詢標題與作者。同一份報告中，每個 PR 查詢一次。API 查詢失敗時擷取會回報錯誤並保留上次輸出。
+`get_nightly_report_data.py` 用 `gh` 向 GitHub 查 run 清單，再逐一查各 PR 的標題、作者與 comment 歷史。run 清單查詢失敗、超過兩成的列查不到，或所有 comment 都解析不出結果時，擷取會回報錯誤並保留上次輸出。
 
 Full 日期以兩套測試中較早的開始時間換算台北日期。週五報告需要當天的 Full 發布；其他日期使用統計日當天或之前最新的 Full。報告顯示該次 Full 的日期，缺少 coverage 時顯示 unavailable。
 
